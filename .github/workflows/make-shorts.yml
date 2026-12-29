@@ -1,0 +1,124 @@
+name: Make Shorts
+run-name: "🎬 ${{ inputs.url }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Link YouTube / video"
+        required: true
+      num_clips:
+        description: "Jumlah short"
+        default: "3"
+      min_sec:
+        description: "Durasi minimal (detik)"
+        default: "25"
+      max_sec:
+        description: "Durasi maksimal (detik)"
+        default: "60"
+      crop:
+        description: "Mode crop 9:16"
+        type: choice
+        options: [face, center, blur]
+        default: face
+      subtitles:
+        description: "Subtitle otomatis"
+        type: boolean
+        default: true
+      title_overlay:
+        description: "Judul/hook di atas video (3 detik pertama)"
+        type: boolean
+        default: true
+      language:
+        description: "Bahasa (auto / id / en)"
+        default: "auto"
+      whisper_model:
+        description: "Model transkrip (lebih besar = lebih akurat tapi lambat)"
+        type: choice
+        options: [tiny, base, small, medium]
+        default: small
+      timestamps:
+        description: "Opsional, manual: 01:20-02:05, 10:00-10:45 (kosong = AI pilih otomatis)"
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  shorts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # yt-dlp butuh runtime JavaScript (Deno) untuk YouTube
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Install ffmpeg & font
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Install Python packages
+        run: pip install -U -r requirements.txt
+
+      - name: Cache model Whisper
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-${{ inputs.whisper_model }}
+
+      - name: Siapkan cookies YouTube (opsional)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then printf '%s\n' "$YT_COOKIES" > cookies.txt; echo "cookies dipakai"; fi
+
+      - name: Buat shorts
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          # input dilewatkan lewat env (bukan langsung di script) supaya aman dari injeksi
+          IN_URL: ${{ inputs.url }}
+          IN_NUM: ${{ inputs.num_clips }}
+          IN_MIN: ${{ inputs.min_sec }}
+          IN_MAX: ${{ inputs.max_sec }}
+          IN_CROP: ${{ inputs.crop }}
+          IN_SUBS: ${{ inputs.subtitles }}
+          IN_TITLE: ${{ inputs.title_overlay }}
+          IN_LANG: ${{ inputs.language }}
+          IN_MODEL: ${{ inputs.whisper_model }}
+          IN_TS: ${{ inputs.timestamps }}
+        run: |
+          python scripts/make_shorts.py \
+            --url "$IN_URL" --num-clips "$IN_NUM" --min-sec "$IN_MIN" --max-sec "$IN_MAX" \
+            --crop "$IN_CROP" --subtitles "$IN_SUBS" --title-overlay "$IN_TITLE" \
+            --language "$IN_LANG" --whisper-model "$IN_MODEL" --timestamps "$IN_TS"
+          rm -f cookies.txt
+
+      - name: Upload ke GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="shorts-${{ github.run_id }}"
+          gh release create "$TAG" output/*.mp4 output/clips.json \
+            --title "$(cat output/release_title.txt)" \
+            --notes-file output/summary.md
+
+      - name: Simpan juga sebagai artifact (cadangan 7 hari)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shorts-${{ github.run_id }}
+          path: output/
+          retention-days: 7
+          if-no-files-found: ignore
