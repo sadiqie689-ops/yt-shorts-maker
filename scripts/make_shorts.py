@@ -109,12 +109,18 @@ def transcribe(video: Path, work: Path, model_size: str, language: str) -> dict:
         return json.loads(cache.read_text())
     from faster_whisper import WhisperModel  # import di sini supaya mode test tidak butuh
 
-    audio = work / "audio.wav"
-    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", audio])
+    import numpy as np
+
+    # Audio di-decode oleh ffmpeg lalu dikirim sebagai array, supaya tidak bergantung
+    # pada PyAV (versi PyAV baru tidak cocok dengan decoder bawaan faster-whisper).
+    pcm = work / "audio_16k.pcm"
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000",
+         "-f", "s16le", "-acodec", "pcm_s16le", pcm])
+    audio = np.fromfile(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     log(f"Transkrip dengan whisper '{model_size}' (CPU)… ini bagian paling lama.")
     model = WhisperModel(model_size, device="cpu", compute_type="int8")
     segments, info = model.transcribe(
-        str(audio), language=None if language in ("", "auto") else language,
+        audio, language=None if language in ("", "auto") else language,
         word_timestamps=True, vad_filter=True, beam_size=1)
     segs, words = [], []
     for s in segments:
