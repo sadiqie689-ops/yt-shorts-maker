@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -140,28 +141,60 @@ def _http_json(url: str, body: dict, headers: dict) -> dict:
         with urllib.request.urlopen(req, timeout=600) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='ignore')[:500]}") from e
+        err = RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='ignore')[:500]}")
+        err.code = e.code
+        raise err from e
+
+
+RETRY_CODES = {429, 500, 502, 503, 504, 529}
+
+
+def _with_retry(label: str, fn, waits=(10, 30, 60)):
+    """Coba ulang saat server AI sibuk (429/5xx)."""
+    for i in range(len(waits) + 1):
+        try:
+            return fn()
+        except RuntimeError as e:
+            code = getattr(e, "code", None)
+            if code not in RETRY_CODES or i == len(waits):
+                raise
+            log(f"  {label} sibuk (HTTP {code}), coba lagi dalam {waits[i]} detik…")
+            time.sleep(waits[i])
 
 
 def ask_llm(prompt: str) -> str | None:
+    errors = []
     if os.getenv("ANTHROPIC_API_KEY"):
         model = os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-5-5"
         log(f"Memilih highlight dengan Claude ({model})…")
-        r = _http_json("https://api.anthropic.com/v1/messages",
-                       {"model": model, "max_tokens": 4000,
-                        "messages": [{"role": "user", "content": prompt}]},
-                       {"x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                        "anthropic-version": "2023-06-01", "content-type": "application/json"})
-        return "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+        try:
+            r = _with_retry("Claude", lambda: _http_json(
+                "https://api.anthropic.com/v1/messages",
+                {"model": model, "max_tokens": 4000, "messages": [{"role": "user", "content": prompt}]},
+                {"x-api-key": os.environ["ANTHROPIC_API_KEY"],
+                 "anthropic-version": "2023-06-01", "content-type": "application/json"}))
+            return "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+        except Exception as e:
+            log(f"!! Claude gagal: {str(e)[:200]}")
+            errors.append(e)
     if os.getenv("GEMINI_API_KEY"):
-        model = os.getenv("GEMINI_MODEL") or "gemini-3.6-flash"
-        log(f"Memilih highlight dengan Gemini ({model})…")
-        r = _http_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            {"contents": [{"parts": [{"text": prompt}]}],
-             "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}},
-            {"x-goog-api-key": os.environ["GEMINI_API_KEY"], "content-type": "application/json"})
-        return r["candidates"][0]["content"]["parts"][0]["text"]
+        # model utama + cadangan, dipakai berurutan kalau model sebelumnya sibuk/tidak ada
+        models = [os.getenv("GEMINI_MODEL") or "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
+        for model in dict.fromkeys(models):
+            log(f"Memilih highlight dengan Gemini ({model})…")
+            try:
+                r = _with_retry(f"Gemini {model}", lambda: _http_json(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    {"contents": [{"parts": [{"text": prompt}]}],
+                     "generationConfig": {"temperature": 0.4, "responseMimeType": "application/json"}},
+                    {"x-goog-api-key": os.environ["GEMINI_API_KEY"], "content-type": "application/json"}),
+                    waits=(10, 30))
+                return r["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception as e:
+                log(f"!! Gemini {model} gagal: {str(e)[:200]}")
+                errors.append(e)
+    if errors:
+        raise errors[-1]
     return None
 
 
